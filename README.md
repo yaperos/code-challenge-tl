@@ -1,197 +1,257 @@
-# Yape Code Challenge 🚀
+# Yape Challenge — Payment Settlement Pipeline
 
-Welcome. This challenge is designed for experienced engineers being considered for **tech lead and staff-level** roles. It tests your ability to reason about distributed systems, event-driven architecture, and platform design — not just your ability to ship working code.
+Event-driven payment settlement system built with NestJS, PostgreSQL, Kafka, and the Transactional Outbox pattern.
 
-There are three challenges. **Pick one.** Go deep rather than broad.
-
----
-
-## Table of Contents
-
-- [What we're evaluating](#what-were-evaluating)
-- [Challenge 1 — Payment settlement pipeline](#challenge-1--payment-settlement-pipeline)
-- [Challenge 2 — Wallet transfer with distributed saga](#challenge-2--wallet-transfer-with-distributed-saga)
-- [Challenge 3 — Shared platform library design](#challenge-3--shared-platform-library-design)
-- [Tech stack](#tech-stack)
-- [Submission](#submission)
-
----
-
-## What we're evaluating
-
-We're not looking for a perfect system. We're looking for evidence that you think like a tech lead:
-
-- You treat trade-offs as first-class decisions, not implementation details.
-- You build for the engineer who reads your code six months from now, not for the PR reviewer today.
-- You can identify the antipattern in a brief before someone points it out to you.
-- You know what you deliberately left out — and why.
-
-Every challenge includes an **optional escalation**. It's genuinely optional; finishing the core well beats rushing to the escalation.
-
----
-
-## Challenge 1 — Payment settlement pipeline
-
-### Premise
-
-You're building the payment processing backbone for a multi-country wallet. A payment initiated in one country may touch ledger entries, fraud scoring, and notification services that are fully independent. Your solution must remain correct under partial failures and message redelivery.
-
-### Architecture overview
-
+## Architecture
 
 ```
-Payment API ──► Outbox table ──[relay]──► Kafka topic
-                                          (payment.created.v1)
-                                               │
-                          ┌────────────────────┼────────────────────┐
-                          ▼                    ▼                    ▼
-                   FraudConsumer        LedgerConsumer       NotifyConsumer
-                   (risk scoring)    (double-entry write)   (push / email)
-                          │                    │
-                          └────────┬───────────┘
-                                   ▼
-                             Status saga
-                          (eventual consistency)
-                               │
-                    ┌──────────┴──────────┐
-                    ▼ (on failure)        ▼ (on success)
-               DLT topic            payment.settled.v1
-          (payment.failed.v1)
+Payment API ──→ Outbox table ──[relay]──→ Kafka ({country}.payments.payment.created.v1)
+                                                │
+                             ┌──────────────────┼──────────────────┐
+                             ▼                  ▼                  ▼
+                      FraudConsumer      LedgerConsumer      NotifyConsumer
+                      (risk scoring)   (double-entry write)  (push / email)
+                         │  │               │  │
+                    ok   │  │ retries   ok  │  │ retries
+                         │  │ exhausted     │  │ exhausted
+                         ▼  ▼               ▼  ▼
+          fraud.completed.v1  ──┐  ledger.posted.v1  ──┐
+                         │      │            │          │
+                         │      ▼            │          ▼
+                         │  HandleDLTUseCase │   HandleDLTUseCase
+                         │      │            │          │
+                         │      └──────┬─────┘──────────┘
+                         │             ▼
+                         │    payment.failed.v1
+                         │
+                         └────────┬──────────┘
+                                  ▼
+                      StatusAggregatorConsumer
+                                  │
+                                  ▼
+                        payment.settled.v1
 ```
 
-### Required deliverables
+Topics follow per-country namespacing: `{country}.payments.{aggregate}.{event}.{version}`
+(e.g., `pe.payments.payment.created.v1`, `mx.payments.ledger.posted.v1`).
+Consumers subscribe via regex and process all countries.
 
-1. **Transactional outbox** — A `PaymentService` (NestJS) that writes a payment record and its outbox entry in a single local transaction. A separate relay process publishes to Kafka. The broker must never be called inside the database transaction.
+### Happy Path
 
-2. **Idempotent consumers** — At least two downstream consumers (`FraudConsumer`, `LedgerConsumer`) in separate NestJS modules. Reprocessing the same event twice must produce no observable side effect.
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as Payment API
+    participant DB as PostgreSQL
+    participant Relay as Outbox Relay
+    participant K as Kafka
+    participant Fraud as FraudConsumer
+    participant Ledger as LedgerConsumer
+    participant Agg as StatusAggregator
+    participant Notify as NotifyConsumer
 
-3. **DLT handler** — When a consumer exceeds its retry budget, emit a compensating event to a Dead Letter Topic rather than silently dropping the message.
+    Client->>API: POST /payments {amount, currency, country}
+    API->>DB: INSERT payment (pending) + outbox event (atomic)
+    API-->>Client: 201 {paymentId, status: "pending"}
 
-4. **Status query endpoint** — A GET endpoint that reflects eventual consistency honestly. A payment may return `pending` after creation and only transition to `settled` or `failed` once both consumers have acknowledged.
+    loop Poll every ~1s
+        Relay->>DB: SELECT unpublished outbox events
+        Relay->>K: Publish to {country}.payments.payment.created.v1
+        Relay->>DB: Mark as published
+    end
 
-### What a strong solution looks like
+    par Parallel consumers
+        K->>Fraud: payment.created.v1
+        Fraud->>DB: Save fraud_result + consumer_ack + outbox (atomic)
+        Note over Fraud: Risk scoring (low/medium/high)
 
-- The outbox relay is a distinct process boundary — not a `setInterval` in the same NestJS app.
-- Idempotency keys live on the consumer side (keyed by `eventId`), not on the producer side.
-- The status endpoint documents its consistency guarantees explicitly — either in code comments or in an API response envelope.
-- The candidate can explain what happens if the relay crashes between writing the outbox entry and publishing to Kafka.
+        K->>Ledger: payment.created.v1
+        Ledger->>DB: Save ledger entries + consumer_ack + outbox (atomic)
+        Note over Ledger: Double-entry (debit + credit)
+    end
 
-### What disqualifies a solution
+    Relay->>K: fraud.completed.v1
+    Relay->>K: ledger.posted.v1
 
-- Calling `kafkaClient.emit()` directly inside a `@Transaction()` decorator. This is the most common mistake at this level and it produces silent data loss.
+    K->>Agg: fraud.completed.v1
+    Agg->>DB: Check fraud_results exists? Yes. Ledger exists? No.
+    Note over Agg: Waiting for both consumers
 
-### Optional escalation
+    K->>Agg: ledger.posted.v1
+    Agg->>DB: Check fraud_results exists? Yes. Ledger exists? Yes.
+    Agg->>DB: UPDATE payment → settled + outbox event (atomic)
 
-Add a per-country topic namespace (`pe.payments.payment.created.v1`, `mx.payments.payment.created.v1`) and document what that implies for consumer group strategy across countries.
+    Relay->>K: payment.settled.v1
+    K->>Notify: payment.settled.v1
+    Note over Notify: Send push/email notification
 
----
+    Client->>API: GET /payments/{id}/status
+    API-->>Client: 200 {status: "settled", consistency: "eventual"}
+```
 
-## Challenge 2 — Wallet transfer with distributed saga
+### Failure Path (Retry Exhaustion)
 
-### Premise
+```mermaid
+sequenceDiagram
+    participant K as Kafka
+    participant Consumer as FraudConsumer / LedgerConsumer
+    participant DLT as HandleDLTUseCase
+    participant DB as PostgreSQL
+    participant Relay as Outbox Relay
 
-Transferring funds between two wallets in different countries requires debiting one ledger and crediting another atomically — without a distributed transaction. You will implement a saga that is safe to replay from any step.
+    K->>Consumer: payment.created.v1
+    Consumer->>Consumer: Attempt 1 - fails
+    Consumer->>Consumer: Wait 1s (backoff)
+    Consumer->>Consumer: Attempt 2 - fails
+    Consumer->>Consumer: Wait 2s (backoff)
+    Consumer->>Consumer: Attempt 3 - fails
+    Note over Consumer: MAX_RETRIES exhausted
 
-### Required deliverables
+    Consumer->>DLT: Execute HandleDLTUseCase
+    DLT->>DB: UPDATE payment → failed + outbox event (atomic)
+    Note over DLT: reason: consumer_exhausted_retries
 
-1. **Transfer orchestrator** — Implement a `TransferOrchestrator` that drives the following steps in order:
+    Relay->>K: payment.failed.v1
+```
 
-   ```
-   DebitWallet → CreditWallet → SettleFX → EmitReceipt
-   ```
+## Tech Stack
 
-   You may use Temporal, a hand-rolled state machine, or pure Kafka choreography. You must justify the choice in writing.
+| Layer     | Technology                        |
+|-----------|-----------------------------------|
+| Runtime   | Node.js 22                        |
+| Framework | NestJS (strict TypeScript)        |
+| Database  | PostgreSQL 16                     |
+| Messaging | Apache Kafka (Confluent 7.6)      |
+| ORM       | TypeORM                           |
+| Testing   | Jest                              |
+| Containers| Docker Compose                    |
 
-2. **Compensation on failure** — If `CreditWallet` fails after `DebitWallet` succeeds, the orchestrator must issue a `ReverseDebit` compensation event. Silent failure is not acceptable.
+## Prerequisites
 
-3. **CQRS read model** — A `TransferReadModel` updated via projected events, not by reading the write-side database. The read model must be consistent enough to serve a GET within 500ms of the saga completing.
+- Node.js 22+ (use `nvm use` to activate)
+- Docker and Docker Compose
 
-4. **Concurrency safety** — If two transfers attempt to debit the same wallet simultaneously, the second must detect the conflict and fail fast. A negative balance is never acceptable.
+## Quick Start
 
-### What a strong solution looks like
+### 1. Start infrastructure
 
-- The candidate picks a clear position on choreography vs. orchestration and can articulate the trade-off: choreography reduces coupling but makes the overall saga state invisible; orchestration makes state explicit but introduces a coordinator as a single point of failure.
-- The idempotency key is placed on the saga instance, not on individual commands, and the candidate can explain why.
-- The read model answers the question: "how do I know the read model isn't serving stale data immediately after the saga closes?" — whether via versioned events, a subscription mechanism, or a documented staleness window.
+```bash
+docker compose up -d postgres zookeeper kafka kafka-init
+```
 
-### What disqualifies a solution
+Wait for all services to be healthy:
 
-A single database transaction spanning two service databases. This is the antipattern the challenge is explicitly designed to surface.
+```bash
+docker compose ps
+```
 
-### Optional escalation
+### 2. Install dependencies
 
-Model the FX settlement step as an external API call with a timeout. Show how the saga handles a timeout that leaves the FX state ambiguous — neither confirmed nor rejected.
+```bash
+npm install
+```
 
----
+### 3. Run the API and relay
 
-## Challenge 3 — Shared platform library design
+In separate terminals:
 
-### Premise
+```bash
+# Terminal 1 — Payment API (HTTP + Kafka consumers)
+npm run start:dev
 
-Your platform team owns the internal libraries that all product squads import. You've been asked to design and ship `@yape/kafka-module` — a NestJS dynamic module that wraps Kafka producer and consumer setup, enforces topic naming conventions, wires DLT automatically, and exposes typed event contracts. You are the only author. Four squads will consume it within the quarter.
+# Terminal 2 — Outbox Relay
+npm run start:relay
+```
 
-### Required deliverables
+### 4. Run with Docker Compose (all-in-one)
 
-1. **Dynamic module API** — A `KafkaModule.forFeature({ topics, consumerGroup })` dynamic module. The module must register producers and consumers via NestJS dependency injection, not global singletons.
+```bash
+docker compose up --build
+```
 
-2. **`@KafkaEvent()` decorator** — A `@KafkaEvent(topicName)` decorator that binds a handler method to a Kafka consumer, analogous to how NestJS `@MessagePattern` works internally.
+The API will be available at `http://localhost:3000`.
 
-3. **Automatic DLT wiring** — If a handler throws and exceeds `maxRetries`, the module routes the message to `{original-topic}.dlt` without any code change required in the consuming squad.
+## API Endpoints
 
-4. **`EventContract<T>` type** — A generic type that enforces schema shape at compile time. Squads must not be able to publish to a topic with a payload that doesn't match the declared contract. A type mismatch must be a TypeScript compile error, not a runtime exception.
+### Create Payment
 
-5. **ADR (Architecture Decision Record)** — Written in MADR format, covering:
-   - Why NestJS dynamic modules over a plain exported class.
-   - How you handle schema evolution without breaking consumers who still reference an older version.
-   - What you would add with two more weeks.
+```bash
+curl -X POST http://localhost:3000/payments \
+  -H 'Content-Type: application/json' \
+  -d '{"amount": 100.50, "currency": "PEN", "country": "PE"}'
+```
 
-### What a strong solution looks like
+**Response 201:**
 
-- The module API feels native to NestJS. A squad importing it should not need to understand Kafka internals to publish an event.
-- Schema evolution is addressed concretely: additive fields, topic versioning (`payment.created.v2`), or a schema registry — the candidate picks one and defends it, with trade-offs acknowledged.
-- The ADR reads like it was written for a real team, not as a post-hoc justification. It documents the options that were rejected and why.
+```json
+{
+  "paymentId": "a1b2c3d4-...",
+  "status": "pending",
+  "createdAt": "2026-03-31T12:00:00.000Z"
+}
+```
 
-### What a weak solution looks like
+### Get Payment Status
 
-- The module wraps Kafka imperatively and tells squads to call `producer.send()` directly.
-- `EventContract<T>` is a runtime validation only (e.g. a Zod schema), with no compile-time enforcement.
-- The ADR is a bulleted list with no trade-off reasoning.
+```bash
+curl http://localhost:3000/payments/{id}/status
+```
 
-### Optional escalation
+**Response 200:**
 
-Publish the module to a local [Verdaccio](https://verdaccio.org/) registry. Document your versioning and release strategy, including how you would communicate breaking changes to consuming squads.
+```json
+{
+  "paymentId": "a1b2c3d4-...",
+  "status": "settled",
+  "amount": 100.50,
+  "currency": "PEN",
+  "country": "PE",
+  "createdAt": "2026-03-31T12:00:00.000Z",
+  "updatedAt": "2026-03-31T12:00:02.000Z"
+}
+```
 
----
+### Health Check
 
-## Tech stack
+```bash
+curl http://localhost:3000/health
+```
 
-The following is the expected stack. Deviations are acceptable if you document the reason.
+## Testing
 
-| Layer | Expected |
-|---|---|
-| Runtime | Node.js 20+ |
-| Framework | NestJS |
-| Messaging | Kafka (local via Docker, or Confluent Cloud) |
-| Database | Your choice — document why |
-| Orchestration | Temporal, native Kafka, or a state machine — justify the choice |
-| Language | TypeScript (strict mode) |
-| Containers | Docker Compose for local environment |
+```bash
+# Unit tests
+npm test
 
----
+```
 
-## Submission
+## Project Structure
 
-1. Fork this repository.
-2. Create a branch named `challenge/{your-name}`.
-3. Open a pull request against `main` in this repository.
+```
+src/
+├── domain/                     # Pure TypeScript — no framework imports
+│   ├── entities/               # Payment, OutboxEvent, LedgerEntry
+│   ├── value-objects/          # Money, PaymentStatus, CountryCode
+│   ├── ports/                  # Repository and publisher interfaces
+│   └── errors/                 # Domain-specific errors
+├── application/                # Use cases — depends on domain ports only
+│   └── use-cases/              # CreatePayment, ProcessFraud, ProcessLedger, etc.
+├── infrastructure/             # Adapters — implements domain ports
+│   ├── database/               # TypeORM entities, repos, UnitOfWork
+│   ├── kafka/                  # Consumers (FraudModule, LedgerModule)
+│   ├── outbox/                 # Outbox relay service
+│   └── http/                   # Controllers, DTOs, exception filters
+├── app.module.ts               # NestJS module wiring
+├── main.ts                     # API entrypoint
+└── main-relay.ts               # Outbox relay entrypoint
+```
 
-Your PR description must include:
+## Fraud Rules (Informational)
 
-- Which challenge you chose and why.
-- The key architectural decisions you made and the alternatives you rejected.
-- What you would do differently with more time.
-- Any known limitations or shortcuts taken.
+Fraud scoring is advisory — it does not block settlement. Both consumers succeeding always results in `payment.settled.v1`.
 
-**There is no time limit stated intentionally.** A focused solution delivered in four hours tells us more than an exhaustive one delivered in two days. Prioritise depth of reasoning over breadth of features.
-
-If you have questions, open an issue on this repository. We respond to issues within one business day.
+| Condition | Risk Score | Approved |
+|-----------|-----------|----------|
+| amount > 10,000 | high | no |
+| LATAM country + amount > 5,000 | medium | yes |
+| otherwise | low | yes |
