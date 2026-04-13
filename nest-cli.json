@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json.schemastore.org/nest-cli",
+  "collection": "@nestjs/schematics",
+  "sourceRoot": "apps/payment-api/src",
+  "compilerOptions": {
+    "deleteOutDir": true,
+    "webpack": true,
+    "tsConfigPath": "apps/payment-api/tsconfig.app.json"
+  },
+  "monorepo": true,
+  "root": "apps/payment-api",
+  "projects": {
+    "common": {
+      "type": "library",
+      "root": "libs/common",
+      "entryFile": "index",
+      "sourceRoot": "libs/common/src",
+      "compilerOptions": {
+        "tsConfigPath": "libs/common/tsconfig.lib.json"
+      }
+    },
+    "contracts": {
+      "type": "library",
+      "root": "libs/contracts",
+      "entryFile": "index",
+      "sourceRoot": "libs/contracts/src",
+      "compilerOptions": {
+        "tsConfigPath": "libs/contracts/tsconfig.lib.json"
+      }
+    },
+    "database": {
+      "type": "library",
+      "root": "libs/database",
+      "entryFile": "index",
+      "sourceRoot": "libs/database/src",
+      "compilerOptions": {
+        "tsConfigPath": "libs/database/tsconfig.lib.json"
+      }
+    },
+    "fraud-consumer": {
+      "type": "application",
+      "root": "apps/fraud-consumer",
+      "entryFile": "main",
+      "sourceRoot": "apps/fraud-consumer/src",
+      "compilerOptions": {
+        "tsConfigPath": "apps/fraud-consumer/tsconfig.app.json"
+      }
+    },
+    "kafka": {
+      "type": "library",
+      "root": "libs/kafka",
+      "entryFile": "index",
+      "sourceRoot": "libs/kafka/src",
+      "compilerOptions": {
+        "tsConfigPath": "libs/kafka/tsconfig.lib.json"
+      }
+    },
+    "ledger-consumer": {
+      "type": "application",
+      "root": "apps/ledger-consumer",
+      "entryFile": "main",
+      "sourceRoot": "apps/ledger-consumer/src",
+      "compilerOptions": {
+        "tsConfigPath": "apps/ledger-consumer/tsconfig.app.json"
+      }
+    },
+    "notify-consumer": {
+      "type": "application",
+      "root": "apps/notify-consumer",
+      "entryFile": "main",
+      "sourceRoot": "apps/notify-consumer/src",
+      "compilerOptions": {
+        "tsConfigPath": "apps/notify-consumer/tsconfig.app.json"
+      }
+    },
+    "outbox-relay": {
+      "type": "application",
+      "root": "apps/outbox-relay",
+      "entryFile": "main",
+      "sourceRoot": "apps/outbox-relay/src",
+      "compilerOptions": {
+        "tsConfigPath": "apps/outbox-relay/tsconfig.app.json"
+      }
+    },
+    "payment-api": {
+      "type": "application",
+      "root": "apps/payment-api",
+      "entryFile": "main",
+      "sourceRoot": "apps/payment-api/src",
+      "compilerOptions": {
+        "tsConfigPath": "apps/payment-api/tsconfig.app.json"
+      }
+    },
+    "payments-domain": {
+      "type": "library",
+      "root": "libs/payments-domain",
+      "entryFile": "index",
+      "sourceRoot": "libs/payments-domain/src",
+      "compilerOptions": {
+        "tsConfigPath": "libs/payments-domain/tsconfig.lib.json"
+      }
+    }
+  }
+}
