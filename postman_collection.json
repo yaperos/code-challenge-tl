@@ -1,0 +1,586 @@
+{
+  "info": {
+    "name": "Yape Transfer Service",
+    "description": "Challenge 2 — Distributed Wallet Transfer Saga\n\nBase URL: http://localhost:3000/api/v1\n\nWallets de prueba:\n- 11111111-1111-1111-1111-111111111111 (PEN, PE, balance: 100,000)\n- 22222222-2222-2222-2222-222222222222 (MXN, MX, balance: 50,000)\n- 33333333-3333-3333-3333-333333333333 (PEN, PE, balance: 200,000)\n- 44444444-4444-4444-4444-444444444444 (MXN, MX, balance: 10,000)",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "base_url",
+      "value": "http://localhost:3000/api/v1",
+      "type": "string"
+    },
+    {
+      "key": "transfer_id",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "wallet_peru_1",
+      "value": "11111111-1111-1111-1111-111111111111",
+      "type": "string"
+    },
+    {
+      "key": "wallet_mexico_1",
+      "value": "22222222-2222-2222-2222-222222222222",
+      "type": "string"
+    },
+    {
+      "key": "wallet_peru_2",
+      "value": "33333333-3333-3333-3333-333333333333",
+      "type": "string"
+    },
+    {
+      "key": "wallet_mexico_2",
+      "value": "44444444-4444-4444-4444-444444444444",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "1. Transfers",
+      "item": [
+        {
+          "name": "Happy Path — PEN a MXN",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const json = pm.response.json();",
+                  "if (json.transferId) {",
+                  "  pm.collectionVariables.set('transfer_id', json.transferId);",
+                  "  console.log('transfer_id guardado:', json.transferId);",
+                  "}",
+                  "pm.test('Status 202', () => pm.response.to.have.status(202));",
+                  "pm.test('Tiene transferId', () => pm.expect(json.transferId).to.be.a('string'));",
+                  "pm.test('Status PENDING', () => pm.expect(json.status).to.eql('PENDING'));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type",       "value": "application/json" },
+              { "key": "x-idempotency-key",  "value": "happy-path-pen-mxn-{{$timestamp}}" },
+              { "key": "x-correlation-id",   "value": "corr-happy-001" },
+              { "key": "x-user-id",          "value": "user-peru-001" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sourceWalletId\": \"{{wallet_peru_1}}\",\n  \"destinationWalletId\": \"{{wallet_mexico_1}}\",\n  \"amountCents\": \"5000\",\n  \"sourceCurrency\": \"PEN\",\n  \"destinationCurrency\": \"MXN\",\n  \"sourceCountry\": \"PE\",\n  \"destinationCountry\": \"MX\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{base_url}}/transfers",
+              "host": ["{{base_url}}"],
+              "path": ["transfers"]
+            },
+            "description": "Crea una transferencia PE→MX. Guarda el transferId en la variable de colección para usar en el GET."
+          }
+        },
+        {
+          "name": "Happy Path — MXN a PEN",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const json = pm.response.json();",
+                  "if (json.transferId) pm.collectionVariables.set('transfer_id', json.transferId);",
+                  "pm.test('Status 202', () => pm.response.to.have.status(202));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type",       "value": "application/json" },
+              { "key": "x-idempotency-key",  "value": "happy-path-mxn-pen-{{$timestamp}}" },
+              { "key": "x-correlation-id",   "value": "corr-mxn-pen-001" },
+              { "key": "x-user-id",          "value": "user-mexico-001" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sourceWalletId\": \"{{wallet_mexico_1}}\",\n  \"destinationWalletId\": \"{{wallet_peru_2}}\",\n  \"amountCents\": \"2000\",\n  \"sourceCurrency\": \"MXN\",\n  \"destinationCurrency\": \"PEN\",\n  \"sourceCountry\": \"MX\",\n  \"destinationCountry\": \"PE\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{base_url}}/transfers",
+              "host": ["{{base_url}}"],
+              "path": ["transfers"]
+            }
+          }
+        },
+        {
+          "name": "GET Estado de Transferencia",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const json = pm.response.json();",
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Tiene status', () => pm.expect(json.status).to.be.a('string'));",
+                  "console.log('Estado actual:', json.status, '| Step:', json.currentStep);",
+                  "if (json.exchangeRate) console.log('Exchange Rate:', json.exchangeRate);",
+                  "if (json.receiptId) console.log('Receipt ID:', json.receiptId);"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/transfers/{{transfer_id}}",
+              "host": ["{{base_url}}"],
+              "path": ["transfers", "{{transfer_id}}"]
+            },
+            "description": "Consulta el estado desde el Read Model (CQRS). Esperar 3-5s tras crear la transferencia."
+          }
+        },
+        {
+          "name": "GET Estado — ID fijo de prueba",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/transfers/PEGAR-TRANSFER-ID-AQUI",
+              "host": ["{{base_url}}"],
+              "path": ["transfers", "PEGAR-TRANSFER-ID-AQUI"]
+            },
+            "description": "Reemplaza PEGAR-TRANSFER-ID-AQUI con el UUID de la transferencia a consultar."
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. Escenarios de Error",
+      "item": [
+        {
+          "name": "Error — Fondos Insuficientes",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const json = pm.response.json();",
+                  "if (json.transferId) pm.collectionVariables.set('transfer_id', json.transferId);",
+                  "pm.test('Status 202', () => pm.response.to.have.status(202));",
+                  "console.log('Esperar 5s y GET /transfers/' + json.transferId);"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type",       "value": "application/json" },
+              { "key": "x-idempotency-key",  "value": "insuf-{{$timestamp}}" },
+              { "key": "x-correlation-id",   "value": "corr-insuf-001" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sourceWalletId\": \"{{wallet_peru_1}}\",\n  \"destinationWalletId\": \"{{wallet_mexico_1}}\",\n  \"amountCents\": \"9999999\",\n  \"sourceCurrency\": \"PEN\",\n  \"destinationCurrency\": \"MXN\",\n  \"sourceCountry\": \"PE\",\n  \"destinationCountry\": \"MX\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{base_url}}/transfers",
+              "host": ["{{base_url}}"],
+              "path": ["transfers"]
+            },
+            "description": "Intenta debitar 99,999.99 cuando solo hay 100,000 centavos. Resultado esperado: FAILED con failureReason: INSUFFICIENT_FUNDS. Sin compensación."
+          }
+        },
+        {
+          "name": "Error — Wallet Origen No Existe",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const json = pm.response.json();",
+                  "if (json.transferId) pm.collectionVariables.set('transfer_id', json.transferId);",
+                  "pm.test('Status 202', () => pm.response.to.have.status(202));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type",       "value": "application/json" },
+              { "key": "x-idempotency-key",  "value": "notfound-{{$timestamp}}" },
+              { "key": "x-correlation-id",   "value": "corr-notfound-001" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sourceWalletId\": \"99999999-9999-9999-9999-999999999999\",\n  \"destinationWalletId\": \"{{wallet_mexico_1}}\",\n  \"amountCents\": \"1000\",\n  \"sourceCurrency\": \"PEN\",\n  \"destinationCurrency\": \"MXN\",\n  \"sourceCountry\": \"PE\",\n  \"destinationCountry\": \"MX\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{base_url}}/transfers",
+              "host": ["{{base_url}}"],
+              "path": ["transfers"]
+            },
+            "description": "Wallet origen con UUID inexistente. Resultado esperado: FAILED con failureReason: WALLET_NOT_FOUND."
+          }
+        },
+        {
+          "name": "Error — Sin Header x-idempotency-key",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 400', () => pm.response.to.have.status(400));",
+                  "const json = pm.response.json();",
+                  "pm.test('Mensaje de error', () => pm.expect(json.message).to.include('x-idempotency-key'));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sourceWalletId\": \"{{wallet_peru_1}}\",\n  \"destinationWalletId\": \"{{wallet_mexico_1}}\",\n  \"amountCents\": \"1000\",\n  \"sourceCurrency\": \"PEN\",\n  \"destinationCurrency\": \"MXN\",\n  \"sourceCountry\": \"PE\",\n  \"destinationCountry\": \"MX\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{base_url}}/transfers",
+              "host": ["{{base_url}}"],
+              "path": ["transfers"]
+            },
+            "description": "Sin header x-idempotency-key. Resultado esperado: 400 Bad Request."
+          }
+        },
+        {
+          "name": "Error — Body Inválido (falta campo)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 400', () => pm.response.to.have.status(400));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type",      "value": "application/json" },
+              { "key": "x-idempotency-key", "value": "bad-body-{{$timestamp}}" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sourceWalletId\": \"{{wallet_peru_1}}\",\n  \"amountCents\": \"1000\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{base_url}}/transfers",
+              "host": ["{{base_url}}"],
+              "path": ["transfers"]
+            },
+            "description": "Body sin campos requeridos (destinationWalletId, currencies, countries). Resultado esperado: 400."
+          }
+        },
+        {
+          "name": "Error — Transfer No Encontrada (GET)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 404', () => pm.response.to.have.status(404));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/transfers/00000000-0000-0000-0000-000000000000",
+              "host": ["{{base_url}}"],
+              "path": ["transfers", "00000000-0000-0000-0000-000000000000"]
+            },
+            "description": "UUID válido pero transferencia inexistente. Resultado esperado: 404 Not Found."
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Compensación (Saga Reversal)",
+      "item": [
+        {
+          "name": "Compensación — Crear Transfer (wallet destino BLOQUEADA)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "exec": [
+                  "// ANTES de ejecutar este request:",
+                  "// Bloquear wallet destino desde terminal:",
+                  "// docker exec desafiotecnico-postgres-1 psql -U yape -d yape_transfers -c",
+                  "// \"UPDATE wallets SET status='BLOCKED' WHERE id='22222222-2222-2222-2222-222222222222';\"",
+                  "console.log('PREREQUISITO: Bloquear wallet destino antes de ejecutar.');"
+                ],
+                "type": "text/javascript"
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const json = pm.response.json();",
+                  "if (json.transferId) pm.collectionVariables.set('transfer_id', json.transferId);",
+                  "pm.test('Status 202', () => pm.response.to.have.status(202));",
+                  "console.log('Esperar 6s, luego GET para ver: status=FAILED, compensated=true');"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type",       "value": "application/json" },
+              { "key": "x-idempotency-key",  "value": "comp-reversal-{{$timestamp}}" },
+              { "key": "x-correlation-id",   "value": "corr-comp-001" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sourceWalletId\": \"{{wallet_peru_1}}\",\n  \"destinationWalletId\": \"{{wallet_mexico_1}}\",\n  \"amountCents\": \"5000\",\n  \"sourceCurrency\": \"PEN\",\n  \"destinationCurrency\": \"MXN\",\n  \"sourceCountry\": \"PE\",\n  \"destinationCountry\": \"MX\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{base_url}}/transfers",
+              "host": ["{{base_url}}"],
+              "path": ["transfers"]
+            },
+            "description": "Prerequisito: ejecutar en terminal:\ndocker exec desafiotecnico-postgres-1 psql -U yape -d yape_transfers -c \"UPDATE wallets SET status='BLOCKED' WHERE id='22222222-2222-2222-2222-222222222222';\"\n\nResultado esperado: FAILED con compensated=true. El saldo de la wallet origen debe restaurarse."
+          }
+        },
+        {
+          "name": "Compensación — Verificar Estado (GET)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const json = pm.response.json();",
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));",
+                  "pm.test('Transfer FAILED', () => pm.expect(json.status).to.eql('FAILED'));",
+                  "pm.test('Compensada', () => pm.expect(json.compensated).to.be.true);",
+                  "console.log('failureReason:', json.failureReason);",
+                  "console.log('compensated:', json.compensated);"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/transfers/{{transfer_id}}",
+              "host": ["{{base_url}}"],
+              "path": ["transfers", "{{transfer_id}}"]
+            },
+            "description": "Verifica que la compensación ocurrió: status=FAILED, compensated=true."
+          }
+        }
+      ]
+    },
+    {
+      "name": "4. Idempotencia",
+      "item": [
+        {
+          "name": "Idempotencia — Primera Llamada",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const json = pm.response.json();",
+                  "pm.collectionVariables.set('transfer_id', json.transferId);",
+                  "pm.collectionVariables.set('idempotent_transfer_id', json.transferId);",
+                  "pm.test('Status 202', () => pm.response.to.have.status(202));",
+                  "console.log('Primera llamada, transferId:', json.transferId);"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type",       "value": "application/json" },
+              { "key": "x-idempotency-key",  "value": "idem-key-fijo-12345" },
+              { "key": "x-correlation-id",   "value": "corr-idem-001" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sourceWalletId\": \"{{wallet_peru_2}}\",\n  \"destinationWalletId\": \"{{wallet_mexico_2}}\",\n  \"amountCents\": \"1000\",\n  \"sourceCurrency\": \"PEN\",\n  \"destinationCurrency\": \"MXN\",\n  \"sourceCountry\": \"PE\",\n  \"destinationCountry\": \"MX\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{base_url}}/transfers",
+              "host": ["{{base_url}}"],
+              "path": ["transfers"]
+            },
+            "description": "Primera llamada con x-idempotency-key fija."
+          }
+        },
+        {
+          "name": "Idempotencia — Segunda Llamada (misma key)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const json = pm.response.json();",
+                  "const firstId = pm.collectionVariables.get('idempotent_transfer_id');",
+                  "pm.test('Status 202', () => pm.response.to.have.status(202));",
+                  "pm.test('Mismo transferId que la primera llamada', () => {",
+                  "  pm.expect(json.transferId).to.eql(firstId);",
+                  "});",
+                  "console.log('Esperado:', firstId, '| Recibido:', json.transferId);"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type",       "value": "application/json" },
+              { "key": "x-idempotency-key",  "value": "idem-key-fijo-12345" },
+              { "key": "x-correlation-id",   "value": "corr-idem-002-diferente" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sourceWalletId\": \"{{wallet_peru_2}}\",\n  \"destinationWalletId\": \"{{wallet_mexico_2}}\",\n  \"amountCents\": \"1000\",\n  \"sourceCurrency\": \"PEN\",\n  \"destinationCurrency\": \"MXN\",\n  \"sourceCountry\": \"PE\",\n  \"destinationCountry\": \"MX\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{base_url}}/transfers",
+              "host": ["{{base_url}}"],
+              "path": ["transfers"]
+            },
+            "description": "Segunda llamada con la MISMA x-idempotency-key. Debe devolver el mismo transferId."
+          }
+        }
+      ]
+    },
+    {
+      "name": "5. Wallets",
+      "item": [
+        {
+          "name": "Balance — Wallet Peru 1 (PEN)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 200', () => pm.response.to.have.status(200));",
+                  "const json = pm.response.json();",
+                  "console.log('Balance PEN:', json.balanceCents, '| Version:', json.version);"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/transfers/wallets/{{wallet_peru_1}}/balance",
+              "host": ["{{base_url}}"],
+              "path": ["transfers", "wallets", "{{wallet_peru_1}}", "balance"]
+            }
+          }
+        },
+        {
+          "name": "Balance — Wallet Mexico 1 (MXN)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/transfers/wallets/{{wallet_mexico_1}}/balance",
+              "host": ["{{base_url}}"],
+              "path": ["transfers", "wallets", "{{wallet_mexico_1}}", "balance"]
+            }
+          }
+        },
+        {
+          "name": "Balance — Wallet Peru 2 (PEN)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/transfers/wallets/{{wallet_peru_2}}/balance",
+              "host": ["{{base_url}}"],
+              "path": ["transfers", "wallets", "{{wallet_peru_2}}", "balance"]
+            }
+          }
+        },
+        {
+          "name": "Balance — Wallet Mexico 2 (MXN)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/transfers/wallets/{{wallet_mexico_2}}/balance",
+              "host": ["{{base_url}}"],
+              "path": ["transfers", "wallets", "{{wallet_mexico_2}}", "balance"]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "6. FX Ambiguo (Timeout)",
+      "item": [
+        {
+          "name": "FX Ambiguo — Activar fallo (instrucciones)",
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Content-Type",       "value": "application/json" },
+              { "key": "x-idempotency-key",  "value": "fx-ambiguo-{{$timestamp}}" },
+              { "key": "x-correlation-id",   "value": "corr-fxambig-001" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"sourceWalletId\": \"{{wallet_peru_1}}\",\n  \"destinationWalletId\": \"{{wallet_mexico_1}}\",\n  \"amountCents\": \"3000\",\n  \"sourceCurrency\": \"PEN\",\n  \"destinationCurrency\": \"MXN\",\n  \"sourceCountry\": \"PE\",\n  \"destinationCountry\": \"MX\"\n}",
+              "options": { "raw": { "language": "json" } }
+            },
+            "url": {
+              "raw": "{{base_url}}/transfers",
+              "host": ["{{base_url}}"],
+              "path": ["transfers"]
+            },
+            "description": "PREREQUISITO para probar FX ambiguo:\n1. Detener la app\n2. Editar .env: FX_PROVIDER_FAILURE_RATE=1\n3. Reiniciar la app: node dist/main\n4. Ejecutar este request\n5. Esperar ~10-15s y hacer GET\n\nResultado esperado: status=FX_AMBIGUOUS, luego el servicio reintenta automáticamente y resuelve a COMPLETED (el mock siempre tiene rate disponible en el retry)."
+          }
+        }
+      ]
+    }
+  ]
+}
