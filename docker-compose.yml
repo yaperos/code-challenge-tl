@@ -1,0 +1,223 @@
+networks:
+  saga-net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.0
+    hostname: zookeeper
+    networks: [saga-net]
+    environment:
+      ZOOKEEPER_CLIENT_PORT: ${ZOOKEEPER_PORT}
+      ZOOKEEPER_TICK_TIME: 2000
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "${ZOOKEEPER_PORT}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.0
+    hostname: kafka
+    networks: [saga-net]
+    ports:
+      - "${KAFKA_EXTERNAL_PORT}:${KAFKA_EXTERNAL_PORT}"
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:${ZOOKEEPER_PORT}
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:${KAFKA_INTERNAL_PORT},PLAINTEXT_HOST://localhost:${KAFKA_EXTERNAL_PORT}
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:${KAFKA_EXTERNAL_PORT}"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  postgres:
+    image: postgres:17
+    hostname: postgres
+    networks: [saga-net]
+    ports:
+      - "${POSTGRES_PORT}:${POSTGRES_PORT}"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  fx-mock:
+    image: node:22-alpine
+    hostname: fx-mock
+    networks: [saga-net]
+    ports:
+      - "${FX_MOCK_PORT}:${FX_MOCK_PORT}"
+    environment:
+      FX_MOCK_PORT: ${FX_MOCK_PORT}
+      FX_MOCK_DEFAULT_DELAY_MS: ${FX_MOCK_DEFAULT_DELAY_MS}
+      FX_MOCK_DEFAULT_RATE: ${FX_MOCK_DEFAULT_RATE}
+    command: >
+      node -e "
+        const http = require('http');
+        const PORT = parseInt(process.env.FX_MOCK_PORT);
+        const DEFAULT_DELAY = parseInt(process.env.FX_MOCK_DEFAULT_DELAY_MS);
+        const DEFAULT_RATE = parseFloat(process.env.FX_MOCK_DEFAULT_RATE);
+        http.createServer((req, res) => {
+          const delay = parseInt(new URL(req.url, 'http://x').searchParams.get('delay') || DEFAULT_DELAY);
+          setTimeout(() => {
+            res.writeHead(200, {'Content-Type': 'application/json'});
+            res.end(JSON.stringify({ rate: DEFAULT_RATE, settled: true }));
+          }, delay);
+        }).listen(PORT, () => console.log('fx-mock on :' + PORT));
+      "
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:${FX_MOCK_PORT}/ || exit 0"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+
+  kafka-init:
+    image: confluentinc/cp-kafka:7.6.0
+    networks: [saga-net]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command: >
+      "kafka-topics --bootstrap-server kafka:${KAFKA_INTERNAL_PORT} --create --if-not-exists --topic wallet.debit.cmd --partitions 1 --replication-factor 1 &&
+       kafka-topics --bootstrap-server kafka:${KAFKA_INTERNAL_PORT} --create --if-not-exists --topic wallet.credit.cmd --partitions 1 --replication-factor 1 &&
+       kafka-topics --bootstrap-server kafka:${KAFKA_INTERNAL_PORT} --create --if-not-exists --topic wallet.reverse-debit.cmd --partitions 1 --replication-factor 1 &&
+       kafka-topics --bootstrap-server kafka:${KAFKA_INTERNAL_PORT} --create --if-not-exists --topic fx.settle.cmd --partitions 1 --replication-factor 1 &&
+       kafka-topics --bootstrap-server kafka:${KAFKA_INTERNAL_PORT} --create --if-not-exists --topic receipt.emit.cmd --partitions 1 --replication-factor 1 &&
+       kafka-topics --bootstrap-server kafka:${KAFKA_INTERNAL_PORT} --create --if-not-exists --topic wallet.debit.succeeded --partitions 1 --replication-factor 1 &&
+       kafka-topics --bootstrap-server kafka:${KAFKA_INTERNAL_PORT} --create --if-not-exists --topic wallet.debit.failed --partitions 1 --replication-factor 1 &&
+       kafka-topics --bootstrap-server kafka:${KAFKA_INTERNAL_PORT} --create --if-not-exists --topic wallet.credit.succeeded --partitions 1 --replication-factor 1 &&
+       kafka-topics --bootstrap-server kafka:${KAFKA_INTERNAL_PORT} --create --if-not-exists --topic wallet.credit.failed --partitions 1 --replication-factor 1 &&
+       kafka-topics --bootstrap-server kafka:${KAFKA_INTERNAL_PORT} --create --if-not-exists --topic fx.settled --partitions 1 --replication-factor 1 &&
+       kafka-topics --bootstrap-server kafka:${KAFKA_INTERNAL_PORT} --create --if-not-exists --topic fx.failed --partitions 1 --replication-factor 1 &&
+       kafka-topics --bootstrap-server kafka:${KAFKA_INTERNAL_PORT} --create --if-not-exists --topic fx.ambiguous --partitions 1 --replication-factor 1 &&
+       kafka-topics --bootstrap-server kafka:${KAFKA_INTERNAL_PORT} --create --if-not-exists --topic receipt.emitted --partitions 1 --replication-factor 1 &&
+       kafka-topics --bootstrap-server kafka:${KAFKA_INTERNAL_PORT} --create --if-not-exists --topic transfer.updated --partitions 1 --replication-factor 1 &&
+       echo 'All topics created'"
+    restart: "no"
+
+  db-seed:
+    image: postgres:17
+    networks: [saga-net]
+    env_file: .env.example
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command: >
+      "until psql -h postgres -U ${POSTGRES_USER} -d ${POSTGRES_DB} -c 'SELECT 1 FROM wallets LIMIT 1' > /dev/null 2>&1; do
+        echo 'Waiting for wallets table...'; sleep 2;
+       done &&
+       psql -h postgres -U ${POSTGRES_USER} -d ${POSTGRES_DB} -c \"
+         INSERT INTO wallets (id, balance, currency, version, \\\"createdAt\\\", \\\"updatedAt\\\")
+         VALUES
+           ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 10000, 'PEN', 1, NOW(), NOW()),
+           ('b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a22',  5000, 'PEN', 1, NOW(), NOW())
+         ON CONFLICT (id) DO NOTHING;
+       \" && echo 'Seed complete'"
+    restart: "no"
+
+  orchestrator:
+    build:
+      context: .
+      dockerfile: apps/orchestrator/Dockerfile
+    hostname: orchestrator
+    networks: [saga-net]
+    ports:
+      - "${ORCHESTRATOR_PORT}:${ORCHESTRATOR_PORT}"
+    env_file: .env.example
+    environment:
+      KAFKA_BROKERS: kafka:${KAFKA_INTERNAL_PORT}
+      POSTGRES_HOST: postgres
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+
+  wallet-service:
+    build:
+      context: .
+      dockerfile: apps/wallet-service/Dockerfile
+    hostname: wallet-service
+    networks: [saga-net]
+    env_file: .env.example
+    environment:
+      KAFKA_BROKERS: kafka:${KAFKA_INTERNAL_PORT}
+      POSTGRES_HOST: postgres
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+
+  fx-service:
+    build:
+      context: .
+      dockerfile: apps/fx-service/Dockerfile
+    hostname: fx-service
+    networks: [saga-net]
+    env_file: .env.example
+    environment:
+      KAFKA_BROKERS: kafka:${KAFKA_INTERNAL_PORT}
+      FX_API_URL: http://fx-mock:${FX_MOCK_PORT}
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      fx-mock:
+        condition: service_started
+
+  receipt-service:
+    build:
+      context: .
+      dockerfile: apps/receipt-service/Dockerfile
+    hostname: receipt-service
+    networks: [saga-net]
+    env_file: .env.example
+    environment:
+      KAFKA_BROKERS: kafka:${KAFKA_INTERNAL_PORT}
+      POSTGRES_HOST: postgres
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+
+  query-service:
+    build:
+      context: .
+      dockerfile: apps/query-service/Dockerfile
+    hostname: query-service
+    networks: [saga-net]
+    ports:
+      - "${QUERY_SERVICE_PORT}:${QUERY_SERVICE_PORT}"
+    env_file: .env.example
+    environment:
+      KAFKA_BROKERS: kafka:${KAFKA_INTERNAL_PORT}
+      POSTGRES_HOST: postgres
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy

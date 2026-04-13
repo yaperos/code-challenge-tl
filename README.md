@@ -1,197 +1,378 @@
-# Yape Code Challenge 🚀
+# Wallet Transfer — Distributed Saga
 
-Welcome. This challenge is designed for experienced engineers being considered for **tech lead and staff-level** roles. It tests your ability to reason about distributed systems, event-driven architecture, and platform design — not just your ability to ship working code.
-
-There are three challenges. **Pick one.** Go deep rather than broad.
-
----
-
-## Table of Contents
-
-- [What we're evaluating](#what-were-evaluating)
-- [Challenge 1 — Payment settlement pipeline](#challenge-1--payment-settlement-pipeline)
-- [Challenge 2 — Wallet transfer with distributed saga](#challenge-2--wallet-transfer-with-distributed-saga)
-- [Challenge 3 — Shared platform library design](#challenge-3--shared-platform-library-design)
-- [Tech stack](#tech-stack)
-- [Submission](#submission)
+**Yape Code Challenge — Challenge 2**  
+Stack: NestJS · Kafka · PostgreSQL · Docker Compose
 
 ---
 
-## What we're evaluating
+## El challenge
 
-We're not looking for a perfect system. We're looking for evidence that you think like a tech lead:
+Transferir fondos entre wallets de forma atómica sin transacciones distribuidas. La implementación debe ser segura para replay desde cualquier paso, compensar en caso de fallo, y servir un read model CQRS que refleje el estado actual de cada transferencia.
 
-- You treat trade-offs as first-class decisions, not implementation details.
-- You build for the engineer who reads your code six months from now, not for the PR reviewer today.
-- You can identify the antipattern in a brief before someone points it out to you.
-- You know what you deliberately left out — and why.
+**Decisiones clave:**
+- **Orquestación** sobre coreografía — estado de saga explícito y centralizado
+- **State machine hand-rolled** sobre Temporal — demuestra los fundamentos sin infraestructura extra  
+- **PostgreSQL** con `SELECT FOR UPDATE` para concurrencia de wallets — balance negativo imposible
+- **`transfer.updated`** como evento de proyección — el query-service es un projector tonto sin lógica de negocio
+- **`string`** para cantidades monetarias en wire format — `BigInt` no es JSON-serializable
 
-Every challenge includes an **optional escalation**. It's genuinely optional; finishing the core well beats rushing to the escalation.
+El razonamiento completo de cada decisión y sus alternativas rechazadas está en [`ADR.md`](./ADR.md).
 
 ---
 
-## Challenge 1 — Payment settlement pipeline
-
-### Premise
-
-You're building the payment processing backbone for a multi-country wallet. A payment initiated in one country may touch ledger entries, fraud scoring, and notification services that are fully independent. Your solution must remain correct under partial failures and message redelivery.
-
-### Architecture overview
-
+## Arquitectura
 
 ```
-Payment API ──► Outbox table ──[relay]──► Kafka topic
-                                          (payment.created.v1)
-                                               │
-                          ┌────────────────────┼────────────────────┐
-                          ▼                    ▼                    ▼
-                   FraudConsumer        LedgerConsumer       NotifyConsumer
-                   (risk scoring)    (double-entry write)   (push / email)
-                          │                    │
-                          └────────┬───────────┘
-                                   ▼
-                             Status saga
-                          (eventual consistency)
-                               │
-                    ┌──────────┴──────────┐
-                    ▼ (on failure)        ▼ (on success)
-               DLT topic            payment.settled.v1
-          (payment.failed.v1)
+POST /transfers
+      │
+      ▼
+ ┌─────────────┐    wallet.debit.cmd      ┌───────────────┐
+ │ Orchestrator│ ────────────────────────▶│ Wallet Service│
+ │  (port 3001)│ ◀────────────────────── │               │
+ └─────────────┘  wallet.debit.succeeded  └───────────────┘
+       │
+       │ wallet.credit.cmd
+       ▼
+ ┌───────────────┐    fx.settle.cmd      ┌────────────┐
+ │ Wallet Service│──────────────────────▶│ FX Service │
+ └───────────────┘◀──────────────────── └────────────┘
+                    fx.settled                │
+                                              │ receipt.emit.cmd
+                                              ▼
+                                    ┌─────────────────┐
+                                    │ Receipt Service  │
+                                    └─────────────────┘
+                                              │ receipt.emitted
+                                              ▼
+                                    ┌─────────────────┐
+                                    │  Orchestrator   │ ──▶ transfer.updated (×5)
+                                    └─────────────────┘
+                                                              │
+                                                              ▼
+                                                    ┌──────────────────┐
+                                                    │  Query Service   │
+                                                    │   (port 3005)    │
+                                                    └──────────────────┘
+
+GET /transfers/:sagaId ──────────────────────────────────▶ { status: "COMPLETED", ... }
 ```
 
-### Required deliverables
+### Estados del saga
 
-1. **Transactional outbox** — A `PaymentService` (NestJS) that writes a payment record and its outbox entry in a single local transaction. A separate relay process publishes to Kafka. The broker must never be called inside the database transaction.
+```
+PENDING ──[debit ok]──▶ DEBITED ──[credit ok]──▶ CREDITED ──[fx ok]──▶ FX_SETTLED ──[receipt ok]──▶ COMPLETED
+   │                       │                         │
+   │[debit fail]           │[credit fail]            │[fx fail]
+   ▼                       ▼                         ▼
+FAILED              COMPENSATING              COMPENSATING
+                          │                         │
+                   [reverse ok]             [reverse ok]
+                          ▼                         ▼
+                       FAILED                    FAILED
 
-2. **Idempotent consumers** — At least two downstream consumers (`FraudConsumer`, `LedgerConsumer`) in separate NestJS modules. Reprocessing the same event twice must produce no observable side effect.
-
-3. **DLT handler** — When a consumer exceeds its retry budget, emit a compensating event to a Dead Letter Topic rather than silently dropping the message.
-
-4. **Status query endpoint** — A GET endpoint that reflects eventual consistency honestly. A payment may return `pending` after creation and only transition to `settled` or `failed` once both consumers have acknowledged.
-
-### What a strong solution looks like
-
-- The outbox relay is a distinct process boundary — not a `setInterval` in the same NestJS app.
-- Idempotency keys live on the consumer side (keyed by `eventId`), not on the producer side.
-- The status endpoint documents its consistency guarantees explicitly — either in code comments or in an API response envelope.
-- The candidate can explain what happens if the relay crashes between writing the outbox entry and publishing to Kafka.
-
-### What disqualifies a solution
-
-- Calling `kafkaClient.emit()` directly inside a `@Transaction()` decorator. This is the most common mistake at this level and it produces silent data loss.
-
-### Optional escalation
-
-Add a per-country topic namespace (`pe.payments.payment.created.v1`, `mx.payments.payment.created.v1`) and document what that implies for consumer group strategy across countries.
+                                         [fx timeout]
+                                              ▼
+                                          AMBIGUOUS  ← requiere reconciliación manual
+```
 
 ---
 
-## Challenge 2 — Wallet transfer with distributed saga
+## Requisitos previos
 
-### Premise
-
-Transferring funds between two wallets in different countries requires debiting one ledger and crediting another atomically — without a distributed transaction. You will implement a saga that is safe to replay from any step.
-
-### Required deliverables
-
-1. **Transfer orchestrator** — Implement a `TransferOrchestrator` that drives the following steps in order:
-
-   ```
-   DebitWallet → CreditWallet → SettleFX → EmitReceipt
-   ```
-
-   You may use Temporal, a hand-rolled state machine, or pure Kafka choreography. You must justify the choice in writing.
-
-2. **Compensation on failure** — If `CreditWallet` fails after `DebitWallet` succeeds, the orchestrator must issue a `ReverseDebit` compensation event. Silent failure is not acceptable.
-
-3. **CQRS read model** — A `TransferReadModel` updated via projected events, not by reading the write-side database. The read model must be consistent enough to serve a GET within 500ms of the saga completing.
-
-4. **Concurrency safety** — If two transfers attempt to debit the same wallet simultaneously, the second must detect the conflict and fail fast. A negative balance is never acceptable.
-
-### What a strong solution looks like
-
-- The candidate picks a clear position on choreography vs. orchestration and can articulate the trade-off: choreography reduces coupling but makes the overall saga state invisible; orchestration makes state explicit but introduces a coordinator as a single point of failure.
-- The idempotency key is placed on the saga instance, not on individual commands, and the candidate can explain why.
-- The read model answers the question: "how do I know the read model isn't serving stale data immediately after the saga closes?" — whether via versioned events, a subscription mechanism, or a documented staleness window.
-
-### What disqualifies a solution
-
-A single database transaction spanning two service databases. This is the antipattern the challenge is explicitly designed to surface.
-
-### Optional escalation
-
-Model the FX settlement step as an external API call with a timeout. Show how the saga handles a timeout that leaves the FX state ambiguous — neither confirmed nor rejected.
+- Docker Desktop con Docker Compose v2
+- Node.js 22 LTS (solo para ejecutar tests — no necesario para levantar el sistema)
+- Puerto 3001, 3005, 4000, 5432, 9092 libres
 
 ---
 
-## Challenge 3 — Shared platform library design
+## Levantar el sistema
 
-### Premise
+```bash
+# 1. Clonar el repositorio
+git clone <repo-url>
+cd wallet-transfer-saga
 
-Your platform team owns the internal libraries that all product squads import. You've been asked to design and ship `@yape/kafka-module` — a NestJS dynamic module that wraps Kafka producer and consumer setup, enforces topic naming conventions, wires DLT automatically, and exposes typed event contracts. You are the only author. Four squads will consume it within the quarter.
+# 2. Construir la imagen base (instala todas las dependencias dentro de Docker)
+#    Solo necesario la primera vez o tras cambios en package.json
+docker build -t wallet-transfer-saga-base -f Dockerfile.base .
 
-### Required deliverables
+# 3. Construir los 5 servicios
+docker compose build
 
-1. **Dynamic module API** — A `KafkaModule.forFeature({ topics, consumerGroup })` dynamic module. The module must register producers and consumers via NestJS dependency injection, not global singletons.
+# 4. Levantar todo (Kafka, PostgreSQL, fx-mock, 5 servicios)
+docker compose up -d
 
-2. **`@KafkaEvent()` decorator** — A `@KafkaEvent(topicName)` decorator that binds a handler method to a Kafka consumer, analogous to how NestJS `@MessagePattern` works internally.
+# Esperar ~30 segundos para que Kafka se estabilice y los topics se creen
+# Los servicios tienen healthchecks — kafka-init crea los 14 topics antes de arrancar los servicios
+# db-seed inserta las wallets de prueba tras que TypeORM cree las tablas
+```
 
-3. **Automatic DLT wiring** — If a handler throws and exceeds `maxRetries`, the module routes the message to `{original-topic}.dlt` without any code change required in the consuming squad.
+Verificar que todos los servicios están corriendo:
 
-4. **`EventContract<T>` type** — A generic type that enforces schema shape at compile time. Squads must not be able to publish to a topic with a payload that doesn't match the declared contract. A type mismatch must be a TypeScript compile error, not a runtime exception.
+```bash
+docker compose ps
+```
 
-5. **ADR (Architecture Decision Record)** — Written in MADR format, covering:
-   - Why NestJS dynamic modules over a plain exported class.
-   - How you handle schema evolution without breaking consumers who still reference an older version.
-   - What you would add with two more weeks.
+Debes ver los siguientes servicios con status `Up` o `Exited (0)`:
 
-### What a strong solution looks like
-
-- The module API feels native to NestJS. A squad importing it should not need to understand Kafka internals to publish an event.
-- Schema evolution is addressed concretely: additive fields, topic versioning (`payment.created.v2`), or a schema registry — the candidate picks one and defends it, with trade-offs acknowledged.
-- The ADR reads like it was written for a real team, not as a post-hoc justification. It documents the options that were rejected and why.
-
-### What a weak solution looks like
-
-- The module wraps Kafka imperatively and tells squads to call `producer.send()` directly.
-- `EventContract<T>` is a runtime validation only (e.g. a Zod schema), with no compile-time enforcement.
-- The ADR is a bulleted list with no trade-off reasoning.
-
-### Optional escalation
-
-Publish the module to a local [Verdaccio](https://verdaccio.org/) registry. Document your versioning and release strategy, including how you would communicate breaking changes to consuming squads.
-
----
-
-## Tech stack
-
-The following is the expected stack. Deviations are acceptable if you document the reason.
-
-| Layer | Expected |
-|---|---|
-| Runtime | Node.js 20+ |
-| Framework | NestJS |
-| Messaging | Kafka (local via Docker, or Confluent Cloud) |
-| Database | Your choice — document why |
-| Orchestration | Temporal, native Kafka, or a state machine — justify the choice |
-| Language | TypeScript (strict mode) |
-| Containers | Docker Compose for local environment |
+| Servicio | Puerto | Notas |
+|----------|--------|-------|
+| `kafka` | 9092 | Broker principal |
+| `zookeeper` | 2181 | Coordinador de Kafka |
+| `postgres` | 5432 | Base de datos compartida |
+| `fx-mock` | 4000 | API FX simulada (rate: 3.72, delay: 300ms) |
+| `kafka-init` | — | Crea los 14 topics y termina (`Exited 0`) |
+| `db-seed` | — | Inserta wallets de prueba y termina (`Exited 0`) |
+| `orchestrator` | 3001 | State machine + HTTP API |
+| `wallet-service` | — | Debit / Credit / ReverseDebit |
+| `fx-service` | — | Settlement FX con timeout |
+| `receipt-service` | — | Emisión de comprobantes |
+| `query-service` | 3005 | CQRS read model |
 
 ---
 
-## Submission
+## Wallets de prueba
 
-1. Fork this repository.
-2. Create a branch named `challenge/{your-name}`.
-3. Open a pull request against `main` in this repository.
+El servicio `db-seed` inserta automáticamente dos wallets al arrancar:
 
-Your PR description must include:
+| Wallet ID | Balance inicial | Moneda |
+|-----------|----------------|--------|
+| `a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11` | 100.00 PEN (10000 centavos) | PEN |
+| `b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a22` | 50.00 PEN (5000 centavos) | PEN |
 
-- Which challenge you chose and why.
-- The key architectural decisions you made and the alternatives you rejected.
-- What you would do differently with more time.
-- Any known limitations or shortcuts taken.
+---
 
-**There is no time limit stated intentionally.** A focused solution delivered in four hours tells us more than an exhaustive one delivered in two days. Prioritise depth of reasoning over breadth of features.
+## Flujo completo — Happy path
 
-If you have questions, open an issue on this repository. We respond to issues within one business day.
+### 1. Iniciar una transferencia
+
+**Linux/macOS (curl):**
+```bash
+curl -s -X POST http://localhost:3001/transfers \
+  -H "Content-Type: application/json" \
+  -d '{
+    "debitWalletId":  "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+    "creditWalletId": "b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a22",
+    "amount": 10,
+    "currency": "PEN"
+  }'
+```
+
+**Windows (PowerShell):**
+```powershell
+$body = @{
+    debitWalletId  = "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
+    creditWalletId = "b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a22"
+    amount         = 10.50
+    currency       = "USD"
+} | ConvertTo-Json
+
+Invoke-RestMethod -Uri http://127.0.0.1:3001/transfers -Method POST -ContentType "application/json" -Body $body
+```
+
+Respuesta inmediata:
+```json
+{ "sagaId": "3b0e844c-e1a7-41f3-8ee5-9588a1bb6bd6" }
+```
+
+### 2. Consultar el estado
+
+**Linux/macOS:**
+```bash
+curl -s http://localhost:3005/transfers/3b0e844c-e1a7-41f3-8ee5-9588a1bb6bd6
+```
+
+**Windows (PowerShell):**
+```powershell
+Invoke-RestMethod -Uri http://127.0.0.1:3005/transfers/3b0e844c-e1a7-41f3-8ee5-9588a1bb6bd6
+```
+
+El saga completa en ~1 segundo. La respuesta final:
+
+```json
+{
+  "sagaId": "3b0e844c-e1a7-41f3-8ee5-9588a1bb6bd6",
+  "status": "COMPLETED",
+  "debitWalletId":  "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+  "creditWalletId": "b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a22",
+  "amount": 10,
+  "currency": "PEN",
+  "fxRate": 3.72,
+  "receiptId": "0bff698a-b86d-48d3-b88f-7d9198a31a48",
+  "failureReason": null,
+  "updatedAt": "2026-04-12T02:04:31.478Z",
+  "_consistency": {
+    "model": "eventual",
+    "eventVersion": 5
+  }
+}
+```
+
+`eventVersion: 5` confirma que se proyectaron los 5 eventos de estado: `PENDING → DEBITED → CREDITED → FX_SETTLED → COMPLETED`.
+
+---
+
+## Flujo de fallo — Compensación
+
+Para disparar una compensación, intenta debitar más de lo disponible:
+
+```bash
+curl -s -X POST http://localhost:3001/transfers \
+  -H "Content-Type: application/json" \
+  -d '{
+    "debitWalletId":  "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+    "creditWalletId": "b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a22",
+    "amount": 9999,
+    "currency": "PEN"
+  }'
+```
+
+El wallet-service detecta fondos insuficientes, emite `wallet.debit.failed`. El orquestador transiciona a `FAILED` (sin compensación porque el débito no se ejecutó):
+
+```json
+{
+  "status": "FAILED",
+  "failureReason": "INSUFFICIENT_FUNDS",
+  "_consistency": { "model": "eventual", "eventVersion": 2 }
+}
+```
+
+Para una compensación real (debit ok → credit falla → reverse-debit), necesitarías un wallet de crédito bloqueado — la compensación `COMPENSATING → FAILED` se puede testear modificando el wallet de crédito directamente en la DB.
+
+---
+
+## Verificar el flujo en Kafka
+
+Confirmar que todos los topics tienen mensajes tras una transferencia exitosa:
+
+```bash
+docker exec wallet-transfer-saga-kafka-1 \
+  kafka-run-class kafka.tools.GetOffsetShell \
+  --broker-list localhost:9092 2>/dev/null | grep -v "^__" | grep -v ":0$" | sort
+```
+
+Resultado esperado para un saga completo:
+
+```
+fx.settle.cmd:0:1
+fx.settled:0:1
+receipt.emit.cmd:0:1
+receipt.emitted:0:1
+transfer.updated:0:5
+wallet.credit.cmd:0:1
+wallet.credit.succeeded:0:1
+wallet.debit.cmd:0:1
+wallet.debit.succeeded:0:1
+```
+
+---
+
+## Tests
+
+### Ejecutar todos los tests
+
+```bash
+# Desde la raíz del monorepo
+npm test
+```
+
+Resultado esperado:
+```
+Test Suites: 4 passed, 4 total
+Tests:       35 passed, 35 total
+```
+
+### Suites incluidas
+
+| Suite | Archivo | Tests |
+|-------|---------|-------|
+| State machine | `apps/orchestrator/test/transfer-saga.orchestrator.spec.ts` | 7 |
+| Wallet service | `apps/wallet-service/test/wallet.service.spec.ts` | 16 |
+| FX service | `apps/fx-service/test/fx.service.spec.ts` | 6 |
+| Money helper | `libs/helpers/money.helper.spec.ts` | 6 |
+
+### Qué cubren los tests
+
+**Orchestrator (`transfer-saga.orchestrator.spec.ts`):**
+- `start()` persiste la saga y emite `DebitWallet`
+- `onDebitSucceeded()` transiciona a `DEBITED` y emite `CreditWallet`
+- `onDebitSucceeded()` es idempotente — si la transición falla (evento duplicado), no emite el siguiente comando
+- `onDebitFailed()` transiciona a `FAILED` sin emitir compensación
+- `onCreditFailed()` transiciona a `COMPENSATING` y emite `ReverseDebit`
+- `onFxAmbiguous()` transiciona a `AMBIGUOUS` sin emitir `ReverseDebit`
+- `onReceiptEmitted()` transiciona a `COMPLETED`
+- Eventos out-of-order (saga no encontrada) se ignoran sin lanzar error
+
+**Wallet service (`wallet.service.spec.ts`):**
+- Debit exitoso actualiza balance
+- `INSUFFICIENT_FUNDS` lanzado cuando `amount > balance`
+- Credit exitoso incrementa balance
+- Reverse-debit restaura balance
+- Idempotencia: operación duplicada (misma `idempotency_key`) no muta el balance
+- Concurrencia: mock de transacciones concurrentes
+
+**FX service (`fx.service.spec.ts`):**
+- Rate retornado cuando API responde dentro del timeout
+- `fx.failed` emitido cuando API responde con error HTTP
+- `fx.ambiguous` emitido cuando API supera el timeout
+
+**Money helper (`money.helper.spec.ts`):**
+- `toCents` / `fromCents` sin pérdida de precisión
+- `subtractMoney` lanza `INSUFFICIENT_FUNDS` correctamente
+- `addMoney` acumula sin overflow
+
+---
+
+## Resetear el entorno
+
+```bash
+# Detener todos los contenedores y eliminar volúmenes (DB + estado Kafka)
+docker compose down -v
+
+# Volver a levantar desde cero
+docker compose up -d
+```
+
+---
+
+## Estructura del proyecto
+
+```
+wallet-transfer-saga/
+├── apps/
+│   ├── orchestrator/      # State machine + POST /transfers (port 3001)
+│   ├── wallet-service/    # Debit / Credit / ReverseDebit con SELECT FOR UPDATE
+│   ├── fx-service/        # Settlement FX con timeout y estado ambiguo
+│   ├── receipt-service/   # Emisión y persistencia de comprobantes
+│   └── query-service/     # CQRS read model + GET /transfers/:id (port 3005)
+├── libs/
+│   ├── contracts/         # Contratos Kafka: topics, commands, events (source of truth)
+│   ├── common/            # Interfaces ISagaStep / ICompensable, filter, interceptor
+│   └── helpers/           # money.helper (BigInt), saga-id, idempotency-key
+├── scripts/
+│   └── seed.sql           # Wallets de prueba (referencia — insertadas por db-seed en compose)
+├── docker-compose.yml
+├── Dockerfile.base        # Imagen base monorepo con node_modules
+├── .env.example           # Variables de entorno (leídas directamente por compose)
+└── ADR.md                 # Architecture Decision Record — todas las decisiones con código
+```
+
+---
+
+## Limitaciones conocidas
+
+- **Sin outbox transaccional**: el estado del saga puede guardarse en DB sin que el mensaje Kafka correspondiente se envíe (ventana de fallo entre las dos operaciones). Documentado en ADR-008.
+- **Una partición Kafka por tópico**: sin escalado horizontal de consumers por diseño del challenge.
+- **Instancia PostgreSQL compartida**: en producción cada servicio tendría su propia DB. La separación lógica existe (conexiones TypeORM separadas, entidades distintas).
+- **Estado `AMBIGUOUS` sin resolución automática**: requiere un job de reconciliación externo.
+- **Sin autenticación en los endpoints HTTP**.
+
+---
+
+## Con más tiempo
+
+1. **Outbox pattern** para eliminar la ventana entre persistencia y emit de Kafka
+2. **Dead letter topics** con alertas y UI de reprocesamiento  
+3. **Integration tests** con `testcontainers` (Postgres + Kafka reales en Docker)
+4. **Job de reconciliación** para sagas en estado `AMBIGUOUS`
+5. **DB por servicio** — cada microservicio con su propia instancia PostgreSQL
