@@ -1,0 +1,15 @@
+# Dependencias
+node_modules/
+dist/
+
+# Logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Entorno
+.env
+
+# Archivos de sistema/Editor
+.DS_Store
+.vscode/
